@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- DHCP: `opn_list_dnsmasq_hosts`, `opn_add_dnsmasq_host`,
+  `opn_update_dnsmasq_host`, and `opn_delete_dnsmasq_host` manage dnsmasq
+  host overrides and static IPv4 reservations through OPNsense's MVC API.
+- Reservation creation and address/identity updates validate inputs and check
+  configured host entries and active leases for IP, MAC, and hostname conflicts.
+- Added camelCase and snake_case endpoint mappings for dnsmasq host CRUD.
+
 ## [0.4.2] - 2026-11-03
 
 ### Security

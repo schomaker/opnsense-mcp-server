@@ -2,7 +2,7 @@
 
 A secure [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server for managing OPNsense firewalls through AI assistants like [Claude Code](https://docs.anthropic.com/en/docs/claude-code), Cursor, and other MCP-compatible tools.
 
-**81 tools** across 10 domains: system, firewall, network, DNS, DHCP, VPN, HAProxy, services, diagnostics, and security.
+**85 tools** across 10 domains: system, firewall, network, DNS, DHCP, VPN, HAProxy, services, diagnostics, and security.
 
 ## Requirements
 
@@ -209,13 +209,17 @@ Add to your Cursor MCP settings (Settings > MCP):
 | `opn_update_dns_override` | Update an Unbound DNS host override and apply immediately. Params: `uuid`, `hostname`, `domain`, `server`, `description`, `enabled` | Yes |
 | `opn_delete_dns_override` | Delete an Unbound DNS host override and apply immediately. Params: `uuid` | Yes |
 
-### DHCP (8 tools)
+### DHCP (12 tools)
 
 | Tool | Description | Writes |
 | --- | --- | --- |
 | `opn_list_dhcp_leases` | Active DHCPv4 leases from the ISC DHCP server | No |
 | `opn_list_kea_leases` | DHCPv4 leases from the Kea DHCP server. Params: `search`, `limit` | No |
 | `opn_list_dnsmasq_leases` | DHCPv4 and DHCPv6 leases from the dnsmasq DNS/DHCP server. Params: `search`, `limit` | No |
+| `opn_list_dnsmasq_hosts` | List dnsmasq host overrides and static DHCP reservations. Params: `search`, `limit` | No |
+| `opn_add_dnsmasq_host` | Create a static IPv4 DHCP reservation after checking host and active-lease conflicts. Params: `hostname`, `ip_address`, `mac_address`, `description` | Yes |
+| `opn_update_dnsmasq_host` | Update a dnsmasq host entry or static DHCP reservation by UUID. Params: `uuid`, `hostname`, `ip_address`, `mac_address`, `description` | Yes |
+| `opn_delete_dnsmasq_host` | Delete a dnsmasq host entry or static DHCP reservation by UUID. Params: `uuid` | Yes |
 | `opn_list_dnsmasq_ranges` | Configured DHCP address ranges (both DHCPv4 and DHCPv6 with RA config). Params: `search`, `limit` | No |
 | `opn_add_dnsmasq_range` | Create a new DHCP range (IPv4 or IPv6 with Router Advertisement configuration). Params: `interface`, `start_addr`, `end_addr`, `prefix_len`, `ra_mode`, `lease_time`, `description` | Yes |
 | `opn_reconfigure_dnsmasq` | Apply pending dnsmasq DNS/DHCP configuration changes | Yes |

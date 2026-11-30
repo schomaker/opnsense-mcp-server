@@ -15,6 +15,8 @@ build/
 
 # Credentials (NEVER commit)
 .env
+*.env
+.secrets/
 *.key
 *_apikey.txt
 

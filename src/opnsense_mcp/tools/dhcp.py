@@ -1,12 +1,104 @@
-"""DHCP tools — ISC, Kea, and dnsmasq lease listing and range management."""
+"""DHCP lease, dnsmasq host reservation, and range management tools."""
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Any
 
 from fastmcp import Context
 
 from opnsense_mcp.server import get_api, get_config_cache, mcp
+
+_DNSMASQ_HOST_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+_DNSMASQ_MAC_RE = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+
+
+def _valid_dnsmasq_reservation(
+    hostname: str,
+    ip_address: str,
+    mac_address: str,
+) -> str | None:
+    """Return a validation error for an IPv4 dnsmasq reservation, if any."""
+    if not _DNSMASQ_HOST_RE.fullmatch(hostname):
+        return "hostname must be a single DNS label (letters, digits, and hyphens)"
+    try:
+        parsed_ip = ipaddress.ip_address(ip_address)
+    except ValueError:
+        return "ip_address must be a valid IPv4 address"
+    if not isinstance(parsed_ip, ipaddress.IPv4Address):
+        return "ip_address must be an IPv4 address"
+    if not _DNSMASQ_MAC_RE.fullmatch(mac_address):
+        return "mac_address must be a six-byte colon-separated MAC address"
+    return None
+
+
+def _field_values(value: Any) -> set[str]:
+    """Normalize OPNsense's scalar or list-like host fields for conflict checks."""
+    if value is None:
+        return set()
+    if isinstance(value, list):
+        parts = [str(item) for item in value]
+    else:
+        parts = re.split(r"[,\s]+", str(value))
+    return {part.strip().casefold() for part in parts if part.strip()}
+
+
+async def _dnsmasq_conflict(
+    api: Any,
+    *,
+    ip_address: str | None = None,
+    mac_address: str | None = None,
+    hostname: str | None = None,
+    exclude_uuid: str = "",
+    allowed_lease_macs: set[str] | None = None,
+) -> str | None:
+    """Check all configured hosts and current leases before reserving an address."""
+    host_result = await api.post(
+        "dnsmasq.settings.search_host",
+        {"current": 1, "rowCount": 500, "searchPhrase": ""},
+    )
+    hosts = host_result.get("rows")
+    total = host_result.get("rowCount", len(hosts) if isinstance(hosts, list) else 0)
+    if not isinstance(hosts, list) or int(total) > len(hosts):
+        return "cannot verify conflicts: dnsmasq host list is incomplete"
+
+    target_ip = ip_address.casefold() if ip_address else None
+    target_mac = mac_address.casefold() if mac_address else None
+    allowed_macs = {value.casefold() for value in (allowed_lease_macs or set())}
+    if target_mac:
+        allowed_macs.add(target_mac)
+    target_hostname = hostname.casefold() if hostname else None
+
+    for host in hosts:
+        if exclude_uuid and str(host.get("uuid", "")) == exclude_uuid:
+            continue
+        host_ips = _field_values(host.get("ip"))
+        host_macs = _field_values(host.get("hwaddr"))
+        host_name = str(host.get("host", "")).casefold()
+        if target_ip and target_ip in host_ips:
+            return f"IP address {ip_address} is already reserved for {host.get('host', 'another host')}"
+        if target_mac and target_mac in host_macs:
+            return f"MAC address {mac_address} is already reserved for {host.get('host', 'another host')}"
+        if target_hostname and target_hostname == host_name:
+            return f"hostname {hostname} is already configured"
+
+    if target_ip:
+        lease_result = await api.post(
+            "dnsmasq.leases.search",
+            {"current": 1, "rowCount": 500, "searchPhrase": ""},
+        )
+        leases = lease_result.get("rows")
+        lease_total = lease_result.get("rowCount", len(leases) if isinstance(leases, list) else 0)
+        if not isinstance(leases, list) or int(lease_total) > len(leases):
+            return "cannot verify conflicts: dnsmasq lease list is incomplete"
+        for lease in leases:
+            lease_ip = str(lease.get("address", lease.get("ip", ""))).casefold()
+            observed_mac = str(lease.get("hwaddr", lease.get("mac", ""))).casefold()
+            if lease_ip == target_ip and observed_mac not in allowed_macs:
+                return f"IP address {ip_address} currently has an active lease for a different device"
+
+    return None
 
 
 @mcp.tool()
@@ -66,6 +158,185 @@ async def opn_list_dnsmasq_leases(
 
 
 # --- Dnsmasq DHCP Range Management ---
+
+
+@mcp.tool()
+async def opn_list_dnsmasq_hosts(
+    ctx: Context,
+    search: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List dnsmasq host overrides and static DHCP reservations.
+
+    Use this to find configured hostnames, IP addresses, and hardware addresses
+    before adding or editing a reservation. Entries with both an IP and a client
+    identifier or hardware address act as static DHCP reservations.
+    Returns: dict with 'rows' and 'rowCount'.
+    """
+    api = get_api(ctx)
+    return await api.post(
+        "dnsmasq.settings.search_host",
+        {"current": 1, "rowCount": min(limit, 500), "searchPhrase": search},
+    )
+
+
+@mcp.tool()
+async def opn_add_dnsmasq_host(
+    ctx: Context,
+    hostname: str,
+    ip_address: str,
+    mac_address: str,
+    description: str = "",
+) -> dict[str, Any]:
+    """Create a dnsmasq static IPv4 DHCP reservation for a device.
+
+    Before writing, checks configured host entries and active dnsmasq leases
+    for IP, MAC, and hostname conflicts. Changes are applied immediately and
+    have no automatic rollback.
+
+    Args:
+        hostname: Single host label, without the domain (e.g. 'printer').
+        ip_address: IPv4 address to reserve (e.g. '192.168.1.25').
+        mac_address: Device MAC address (e.g. 'aa:bb:cc:dd:ee:ff').
+        description: Optional note for the reservation.
+
+    Returns: result, UUID, and dnsmasq reconfigure status.
+    """
+    validation_error = _valid_dnsmasq_reservation(hostname, ip_address, mac_address)
+    if validation_error:
+        return {"error": validation_error}
+
+    api = get_api(ctx)
+    api.require_writes()
+    conflict = await _dnsmasq_conflict(
+        api,
+        ip_address=ip_address,
+        mac_address=mac_address,
+        hostname=hostname,
+    )
+    if conflict:
+        return {"error": conflict}
+
+    host: dict[str, str] = {
+        "host": hostname,
+        "ip": ip_address,
+        "hwaddr": mac_address.lower(),
+        "local": "0",
+    }
+    if description:
+        host["descr"] = description
+
+    result = await api.post("dnsmasq.settings.add_host", {"host": host})
+    reconfigure = await api.post("dnsmasq.service.reconfigure")
+    get_config_cache(ctx).invalidate()
+    return {
+        "result": result.get("result", "unknown"),
+        "uuid": result.get("uuid", ""),
+        "hostname": hostname,
+        "ip_address": ip_address,
+        "mac_address": mac_address.lower(),
+        "reconfigure_status": reconfigure.get("status", "unknown"),
+    }
+
+
+@mcp.tool()
+async def opn_update_dnsmasq_host(
+    ctx: Context,
+    uuid: str,
+    hostname: str | None = None,
+    ip_address: str | None = None,
+    mac_address: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any]:
+    """Update a dnsmasq host override or static DHCP reservation by UUID.
+
+    Only supplied fields are changed. IP, MAC, or hostname changes are checked
+    against current reservations and leases. Changes apply immediately and have
+    no automatic rollback. Find UUIDs with opn_list_dnsmasq_hosts first.
+    """
+    if not uuid.strip():
+        return {"error": "uuid must not be empty"}
+    if hostname is not None and not _DNSMASQ_HOST_RE.fullmatch(hostname):
+        return {"error": "hostname must be a single DNS label (letters, digits, and hyphens)"}
+    if ip_address is not None:
+        try:
+            parsed_ip = ipaddress.ip_address(ip_address)
+        except ValueError:
+            return {"error": "ip_address must be a valid IPv4 address"}
+        if not isinstance(parsed_ip, ipaddress.IPv4Address):
+            return {"error": "ip_address must be an IPv4 address"}
+    if mac_address is not None and not _DNSMASQ_MAC_RE.fullmatch(mac_address):
+        return {"error": "mac_address must be a six-byte colon-separated MAC address"}
+
+    host: dict[str, str] = {}
+    if hostname is not None:
+        host["host"] = hostname
+    if ip_address is not None:
+        host["ip"] = ip_address
+    if mac_address is not None:
+        host["hwaddr"] = mac_address.lower()
+    if description is not None:
+        host["descr"] = description
+    if not host:
+        return {"error": "at least one field to update must be supplied"}
+
+    api = get_api(ctx)
+    api.require_writes()
+    if ip_address is not None or mac_address is not None or hostname is not None:
+        current_result = await api.get("dnsmasq.settings.get_host", path_suffix=uuid)
+        current_host = current_result.get("host", current_result)
+        if not isinstance(current_host, dict):
+            return {"error": "could not read the existing dnsmasq host entry"}
+        current_macs = _field_values(current_host.get("hwaddr"))
+        current_ips = _field_values(current_host.get("ip"))
+        allowed_lease_macs = set()
+        if (
+            ip_address is not None
+            and ip_address.casefold() in current_ips
+            and (mac_address is None or mac_address.casefold() in current_macs)
+        ):
+            allowed_lease_macs = current_macs
+        conflict = await _dnsmasq_conflict(
+            api,
+            ip_address=ip_address,
+            mac_address=mac_address,
+            hostname=hostname,
+            exclude_uuid=uuid,
+            allowed_lease_macs=allowed_lease_macs,
+        )
+        if conflict:
+            return {"error": conflict}
+
+    result = await api.post("dnsmasq.settings.set_host", {"host": host}, path_suffix=uuid)
+    reconfigure = await api.post("dnsmasq.service.reconfigure")
+    get_config_cache(ctx).invalidate()
+    return {
+        "result": result.get("result", "unknown"),
+        "uuid": uuid,
+        "reconfigure_status": reconfigure.get("status", "unknown"),
+    }
+
+
+@mcp.tool()
+async def opn_delete_dnsmasq_host(ctx: Context, uuid: str) -> dict[str, Any]:
+    """Delete a dnsmasq host override or static DHCP reservation by UUID.
+
+    Deletion applies immediately and has no automatic rollback. Confirm the
+    target with opn_list_dnsmasq_hosts before calling.
+    Returns: result, UUID, and dnsmasq reconfigure status.
+    """
+    if not uuid.strip():
+        return {"error": "uuid must not be empty"}
+    api = get_api(ctx)
+    api.require_writes()
+    result = await api.post("dnsmasq.settings.del_host", path_suffix=uuid)
+    reconfigure = await api.post("dnsmasq.service.reconfigure")
+    get_config_cache(ctx).invalidate()
+    return {
+        "result": result.get("result", "unknown"),
+        "uuid": uuid,
+        "reconfigure_status": reconfigure.get("status", "unknown"),
+    }
 
 
 @mcp.tool()
